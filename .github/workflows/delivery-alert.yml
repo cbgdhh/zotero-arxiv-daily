@@ -1,0 +1,103 @@
+name: Check recommendation delivery
+on:
+  workflow_run:
+    workflows: ["Send emails every other day"]
+    types: [completed]
+    branches: [main]
+permissions:
+  actions: read
+jobs:
+  check:
+    if: github.event.workflow_run.event == 'schedule' && github.event.workflow_run.path == '.github/workflows/main.yml'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check scheduled delivery history
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SENDER: ${{ secrets.SENDER }}
+          SENDER_PASSWORD: ${{ secrets.SENDER_PASSWORD }}
+          RECEIVER: ${{ secrets.RECEIVER }}
+        run: |
+          import os, json, smtplib, time
+          from email.message import EmailMessage
+          from urllib.request import Request, urlopen
+          from urllib.error import HTTPError
+          
+          env = os.environ
+          repo = env["GITHUB_REPOSITORY"]
+          def api(path, log=False):
+              req = Request(f"https://api.github.com/repos/{repo}/actions/{path}")
+              req.add_unredirected_header("Authorization", "Bearer " + env["GH_TOKEN"])
+              with urlopen(req, timeout=30) as response:
+                  return response.read().decode(errors="replace") if log else json.load(response)
+          
+          def classify(job, log):
+              if job["conclusion"] == "skipped":
+                  return None
+              if "Email sent successfully" in log:
+                  return "sent"
+              if "No zotero papers found" in log:
+                  return "Zotero 没有可用文献，请检查授权和筛选条件"
+              if job["conclusion"] == "success" and "No new papers found" in log:
+                  return None
+              for key, reason in [
+                  ("SMTPAuthenticationError", "邮箱认证失败，请检查授权码"),
+                  ("SMTP", "邮件服务器报错"),
+                  ("Failed to fetch valid arxiv RSS", "arXiv 订阅抓取失败"),
+                  ("TimeoutError", "网络或处理超时"),
+                  ("KeyError", "配置项缺失或读取失败"),
+                  ("No space left", "运行器磁盘空间不足"),
+              ]:
+                  if key in log[-5000:] and job["conclusion"] != "success":
+                      return reason
+              if job["conclusion"] == "success":
+                  return "脚本结束，未发现发信成功或无新论文记录"
+              step = next((s["number"] for s in job["steps"] if s["conclusion"] == "failure"), "?")
+              return f"任务状态 {job['conclusion']}，失败步骤 {step}，请查看运行记录"
+          
+          def outcome(run):
+              jobs = api(f"runs/{run['id']}/jobs")["jobs"]
+              job = next((j for j in jobs if j["name"] == "calculate-and-send"), None)
+              if not job or job["conclusion"] == "skipped":
+                  return None
+              for attempt in range(4):
+                  try:
+                      return classify(job, api(f"jobs/{job['id']}/logs", True))
+                  except HTTPError as e:
+                      if e.code != 404 or attempt == 3:
+                          raise
+                      time.sleep(10)
+          
+          def check():
+              current = json.loads(open(env["GITHUB_EVENT_PATH"]).read())["workflow_run"]
+              if current["path"] != ".github/workflows/main.yml" or current["event"] != "schedule":
+                  return
+              failures = []
+              runs = api("workflows/main.yml/runs?branch=main&event=schedule&per_page=50")["workflow_runs"]
+              for run in [current] + sorted((r for r in runs if r["run_number"] < current["run_number"]), key=lambda r: -r["run_number"]):
+                  if run["status"] != "completed":
+                      return
+                  reason = outcome(run)
+                  if reason == "sent":
+                      break
+                  if reason is None:
+                      if run == current:
+                          return
+                      continue
+                  failures.append(f"{run['created_at']}  #{run['run_number']}  {reason}\n{run['html_url']}")
+                  if len(failures) >= 3:
+                      return
+              if len(failures) != 2:
+                  return
+              msg = EmailMessage()
+              msg["Subject"] = "[Zotero-arXiv] 连续两次定时推送未确认发出"
+              msg["From"], msg["To"] = env["SENDER"], env["RECEIVER"]
+              msg.set_content("最近两次异常（UTC 时间，最新在前）\n\n" + "\n\n".join(failures) + "\n\n正常无新论文和隔日跳过不计。恢复发信后重新计数。")
+              with smtplib.SMTP_SSL("smtp.163.com", 465, timeout=30) as smtp:
+                  smtp.login(env["SENDER"], env["SENDER_PASSWORD"])
+                  smtp.send_message(msg)
+              print("Alert sent")
+          
+          check()
