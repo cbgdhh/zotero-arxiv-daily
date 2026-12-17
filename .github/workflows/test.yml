@@ -2,8 +2,52 @@ name: Test
 on:
   workflow_dispatch:
 
+    inputs:
+      summary_only:
+        description: Only verify summary generation without sending mail
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+env:
+  MODEL_NAME: ${{ vars.MODEL_NAME || 'Qwen/Qwen3-8B' }}
+
 jobs:
+  summary:
+    if: inputs.summary_only
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      - name: Verify model and summary without Zotero or email
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_API_BASE: ${{ secrets.OPENAI_API_BASE }}
+          CUSTOM_CONFIG: ${{ vars.CUSTOM_CONFIG }}
+        run: |
+          printf "%b\n" "$CUSTOM_CONFIG" > config/custom.yaml
+          PYTHONPATH=src uv run --no-project --with hydra-core --with openai --with tiktoken --with loguru python - <<'PY'
+          import os
+          from pathlib import Path
+          from hydra import initialize_config_dir, compose
+          from openai import OpenAI
+          from zotero_arxiv_daily.protocol import Paper
+          with initialize_config_dir(version_base=None, config_dir=str(Path("config").resolve())):
+              llm = compose(config_name="default").llm
+          assert llm.generation_kwargs.model == os.environ["MODEL_NAME"]
+          client = OpenAI(api_key=llm.api.key, base_url=llm.api.base_url, timeout=60, max_retries=1)
+          paper = Paper("synthetic", "Reducing duplicate recommendations", [],
+                        "We remove duplicate records before ranking scientific articles. In a simulated collection, this reduced repeated recommendations by 30 percent without increasing latency.", "example")
+          summary = paper._generate_tldr_with_llm(client, llm)
+          assert summary and summary.strip() and summary.strip() != paper.abstract
+          print("Summary verified:", len(summary.strip()), "characters")
+          PY
   calculate-and-send:
+    if: ${{ !inputs.summary_only }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -29,6 +73,5 @@ jobs:
         run: |
           export DEBUG=true
           printf "%b\n" "$CUSTOM_CONFIG" > config/custom.yaml
-          echo "Use custom config: "
-          cat config/custom.yaml
           uv run src/zotero_arxiv_daily/main.py
+
