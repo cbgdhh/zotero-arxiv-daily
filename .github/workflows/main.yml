@@ -1,11 +1,24 @@
-name: Send emails daily
+name: Send emails every other day
 on:
   workflow_dispatch:
   schedule:
     - cron: '5 22 * * *'
 
 jobs:
+  cadence:
+    runs-on: ubuntu-latest
+    outputs:
+      send: ${{ steps.check.outputs.send }}
+    steps:
+      - id: check
+        run: |
+          # Count Beijing calendar days from Dec 18, 2026 across month boundaries.
+          day=$(( ($(date +%s) + 28800) / 86400 ))
+          echo "send=$(( (day - 20805) % 2 == 0 ))" >> "$GITHUB_OUTPUT"
+
   calculate-and-send:
+    needs: cadence
+    if: github.event_name == 'workflow_dispatch' || needs.cadence.outputs.send == '1'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
