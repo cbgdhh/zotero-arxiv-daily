@@ -1,0 +1,104 @@
+name: Monitor arXiv collection
+on:
+  schedule:
+    # 01:37 and 13:37 Beijing time, away from the 06:05 collection.
+    - cron: '37 5,17 * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: arxiv-collection-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check successful scheduled snapshots
+        id: health
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json, os, time
+          from datetime import datetime, timezone
+          from urllib.request import Request, urlopen
+          from urllib.error import URLError
+
+          def read(path):
+              url = "https://api.github.com/repos/" + os.environ["GITHUB_REPOSITORY"] + "/actions/" + path
+              req = Request(url, headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"]})
+              for attempt in range(3):
+                  try:
+                      with urlopen(req, timeout=15) as response:
+                          return json.load(response)
+                  except URLError:
+                      if attempt == 2:
+                          raise
+                      time.sleep(3)
+
+          now = datetime.now(timezone.utc)
+          # Earlier runs did not create daily snapshots. Allow three days after installation.
+          last = datetime.fromisoformat("2026-12-17T13:40:41+00:00")
+          label = "启用监控以来尚无成功的定时采集"
+          runs = read("workflows/main.yml/runs?branch=main&event=schedule&per_page=20")["workflow_runs"]
+          for run in runs:
+              if datetime.fromisoformat(run["created_at"].replace("Z", "+00:00")) < last:
+                  break
+              jobs = read(f"runs/{run['id']}/jobs")["jobs"]
+              job = next((j for j in jobs if j["name"] == "cadence" and j["conclusion"] == "success"), None)
+              if job:
+                  last = datetime.fromisoformat(job["completed_at"].replace("Z", "+00:00"))
+                  label = "上次定时采集成功时间（UTC） " + last.isoformat()
+                  break
+          hours = (now - last).total_seconds() / 3600
+          # A new successful snapshot resets the incident. Remind weekly if still down.
+          stale = hours >= 72
+          key = f"collection-watch-v1-{int(last.timestamp())}-{max(0, int((hours-72)//168))}"
+          print(f"Hours since snapshot or installation: {hours:.1f}. Stale: {stale}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"stale={int(stale)}", f"key={key}", f"label={label}", f"hours={int(hours)}", sep="\n", file=out)
+
+      - name: Check for an earlier notification
+        if: steps.health.outputs.stale == '1' && github.event_name == 'schedule'
+        id: notified
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.health.outputs.key }}
+          path: alert-sent.txt
+          lookup-only: true
+
+      - name: Notify the existing recipient
+        if: steps.health.outputs.stale == '1' && github.event_name == 'schedule' && steps.notified.outputs.cache-hit != 'true'
+        id: notify
+        shell: python
+        env:
+          SENDER: ${{ secrets.SENDER }}
+          RECEIVER: ${{ secrets.RECEIVER }}
+          SENDER_PASSWORD: ${{ secrets.SENDER_PASSWORD }}
+          LABEL: ${{ steps.health.outputs.label }}
+          HOURS: ${{ steps.health.outputs.hours }}
+        run: |
+          import os, smtplib, ssl
+          from pathlib import Path
+          from email.message import EmailMessage
+          env = os.environ
+          msg = EmailMessage()
+          msg["Subject"] = "[Zotero-arXiv] 已超过 72 小时没有成功采集"
+          msg["From"], msg["To"] = env["SENDER"], env["RECEIVER"]
+          url = "https://github.com/" + env["GITHUB_REPOSITORY"] + "/actions/workflows/main.yml"
+          msg.set_content(f"{env['LABEL']}。已过去 {env['HOURS']} 小时。\n请检查主工作流是否停用、定时触发是否中断，或 cadence 步骤是否报错。\n{url}\n无新论文且采集成功不计为故障。")
+          with smtplib.SMTP_SSL("smtp.163.com", 465, timeout=30, context=ssl.create_default_context()) as smtp:
+              smtp.login(env["SENDER"], env["SENDER_PASSWORD"])
+              smtp.send_message(msg)
+          Path("alert-sent.txt").write_text("sent")
+
+      - name: Remember successful notification
+        if: steps.notify.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.health.outputs.key }}
+          path: alert-sent.txt
