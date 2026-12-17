@@ -4,23 +4,67 @@ on:
   schedule:
     - cron: '5 22 * * *'
 
+permissions:
+  contents: read
+concurrency:
+  group: zotero-digest
+  cancel-in-progress: false
+
 jobs:
   cadence:
     runs-on: ubuntu-latest
     outputs:
+      yesterday: ${{ steps.check.outputs.yesterday }}
       send: ${{ steps.check.outputs.send }}
     steps:
       - id: check
         run: |
           # Count Beijing calendar days from Dec 18, 2026 across month boundaries.
           day=$(( ($(date +%s) + 28800) / 86400 ))
+          echo "today=$day" >> "$GITHUB_OUTPUT"
+          echo "yesterday=$((day - 1))" >> "$GITHUB_OUTPUT"
           echo "send=$(( (day - 20805) % 2 == 0 ))" >> "$GITHUB_OUTPUT"
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      - name: Collect today's public arXiv feed
+        env:
+          CUSTOM_CONFIG: ${{ vars.CUSTOM_CONFIG }}
+        run: |
+          uv run --no-project --with pyyaml --with feedparser python - <<'PY'
+          import os, re, subprocess, yaml, feedparser
+          from pathlib import Path
+          categories = yaml.safe_load(os.environ["CUSTOM_CONFIG"])["source"]["arxiv"]["category"]
+          assert categories and all(re.fullmatch(r"[A-Za-z0-9.-]+", c) for c in categories)
+          url = "https://rss.arxiv.org/atom/" + "+".join(categories)
+          data = subprocess.check_output(["curl", "-fsSL", "--retry", "4", "--max-time", "90", url])
+          feed = feedparser.parse(data)
+          if not feed.feed.get("title") or "Feed error for query" in feed.feed.title or feed.bozo:
+              raise RuntimeError("Failed to fetch valid arxiv RSS feed")
+          print("Daily entries:", len(feed.entries))
+          Path("daily.atom").write_bytes(data)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: today
+          path: daily.atom
+          retention-days: 3
+          overwrite: true
+      - uses: actions/cache/save@v4
+        with:
+          path: daily.atom
+          key: arxiv-feed-v1-${{ steps.check.outputs.today }}
 
   calculate-and-send:
     needs: cadence
-    if: github.event_name == 'workflow_dispatch' || needs.cadence.outputs.send == '1'
+    if: always() && !cancelled() && (github.event_name == 'workflow_dispatch' || needs.cadence.outputs.send == '1' || needs.cadence.result == 'failure')
     runs-on: ubuntu-latest
     steps:
+      - name: Require a valid daily snapshot
+        if: needs.cadence.result != 'success'
+        run: |
+          echo "::error::Failed to fetch valid arxiv RSS feed or save snapshot. See cadence job."
+          exit 1
       - name: Checkout
         uses: actions/checkout@v6
         with:
@@ -30,6 +74,21 @@ jobs:
       - name: Setup uv
         uses: astral-sh/setup-uv@v7
 
+      - uses: actions/cache/restore@v4
+        id: previous
+        with:
+          path: daily.atom
+          key: arxiv-feed-v1-${{ needs.cadence.outputs.yesterday }}
+      - name: Prepare yesterday's snapshot
+        run: |
+          if [[ -f daily.atom ]]; then
+            mv daily.atom yesterday.atom
+          else
+            echo "::warning::Yesterday's snapshot is unavailable. Using today's feed only."
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          name: today
       - name: Run script
         env:
           ZOTERO_ID: ${{ secrets.ZOTERO_ID }}
@@ -39,9 +98,25 @@ jobs:
           SENDER_PASSWORD: ${{ secrets.SENDER_PASSWORD }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENAI_API_BASE: ${{ secrets.OPENAI_API_BASE }}
+          MODEL_NAME: ${{ vars.MODEL_NAME || 'Qwen/Qwen3-8B' }}
           CUSTOM_CONFIG: ${{ vars.CUSTOM_CONFIG }}
         run: |
           printf "%b\n" "$CUSTOM_CONFIG" > config/custom.yaml
-          echo "Use custom config: "
-          cat config/custom.yaml
-          uv run src/zotero_arxiv_daily/main.py
+          PYTHONPATH=src uv run python - <<'PY'
+          import feedparser, runpy, sys
+          from pathlib import Path
+          parse = feedparser.parse
+          def digest(source, *args, **kwargs):
+              if not str(source).startswith("https://rss.arxiv.org/atom/"):
+                  return parse(source, *args, **kwargs)
+              feed = parse(Path("daily.atom").read_bytes())
+              previous = Path("yesterday.atom")
+              if previous.exists():
+                  feed.entries.extend(parse(previous.read_bytes()).entries)
+              # Keep the existing announcement filter and ID deduplication before ranking.
+              print("Combined entries before filtering:", len(feed.entries))
+              return feed
+          feedparser.parse = digest
+          sys.argv = ["src/zotero_arxiv_daily/main.py", "executor.max_paper_num=10"]
+          runpy.run_path(sys.argv[0], run_name="__main__")
+          PY
